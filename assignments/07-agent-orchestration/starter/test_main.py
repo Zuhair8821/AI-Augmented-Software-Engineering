@@ -85,3 +85,39 @@ def test_shopping_list_unknown_id_404():
 def test_shopping_list_rejects_invalid_ids(bad_ids):
     res = client.get("/shopping-list", params={"ids": bad_ids})
     assert res.status_code == 400
+
+
+# --- Task B: Tag filter tests ---
+
+
+def test_list_recipes_filters_by_tag():
+    client.post("/recipes", json={"title": "Pancakes", "tags": ["breakfast", "sweet"]})
+    client.post("/recipes", json={"title": "Omelette", "tags": ["Breakfast", "savory"]})
+    client.post("/recipes", json={"title": "Pasta", "tags": ["dinner"]})
+
+    r = client.get("/recipes", params={"tag": "breakfast"})
+    assert r.status_code == 200
+    titles = [rec["title"] for rec in r.json()]
+    assert titles == ["Pancakes", "Omelette"]
+
+
+def test_list_recipes_tag_filter_trims_and_ignores_case():
+    client.post("/recipes", json={"title": "Smoothie", "tags": [" Vegan ", "quick"]})
+    r = client.get("/recipes", params={"tag": "  VEGAN  "})
+    assert r.status_code == 200
+    assert [rec["title"] for rec in r.json()] == ["Smoothie"]
+
+
+def test_list_recipes_tag_no_match_returns_empty():
+    client.post("/recipes", json={"title": "Salad", "tags": ["lunch"]})
+    r = client.get("/recipes", params={"tag": "dessert"})
+    assert r.status_code == 200
+    assert r.json() == []
+
+
+def test_list_recipes_blank_tag_returns_all():
+    client.post("/recipes", json={"title": "A", "tags": ["one"]})
+    client.post("/recipes", json={"title": "B", "tags": ["two"]})
+    r = client.get("/recipes", params={"tag": "   "})
+    assert r.status_code == 200
+    assert [rec["title"] for rec in r.json()] == ["A", "B"]

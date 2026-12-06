@@ -11,9 +11,13 @@ Test:
     pytest
 """
 import json
+import math
+import re
 import sqlite3
 from contextlib import closing
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
+from typing import NamedTuple
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -164,3 +168,166 @@ def get_shopping_list(ids: str = Query(..., description="Comma-separated recipe 
                 merged.append(cleaned)
 
     return {"recipe_ids": recipe_ids, "ingredients": merged}
+
+
+_QTY_TOKEN = (
+    r"(?:\d+\s+\d+/\d+|\d+/\d+|\d+(?:\.\d+)?)"
+    r"(?![/.\d])"
+)
+LEADING_QUANTITY_RE = re.compile(
+    rf"^(?P<lead>\s*)"
+    rf"(?P<low>{_QTY_TOKEN})"
+    rf"(?:(?P<range_sep>\s*[-–]\s*)(?P<high>{_QTY_TOKEN}))?"
+    rf"(?P<sep>\s*)(?P<rest>.*)$"
+)
+
+
+class ParsedQuantity(NamedTuple):
+    lead: str
+    low: Decimal
+    range_sep: str | None
+    high: Decimal | None
+    sep: str
+    rest: str
+
+
+class ScaledRecipeOut(BaseModel):
+    id: int
+    title: str
+    ingredients: list[str]
+    tags: list[str]
+    scale_factor: float
+
+
+def _parse_single_quantity(token: str) -> Decimal | None:
+    """Parse a mixed number, simple fraction, decimal, or integer into Decimal."""
+    parts = token.split()
+    try:
+        if len(parts) == 2 and "/" in parts[1]:
+            whole = Decimal(parts[0])
+            num_s, den_s = parts[1].split("/", 1)
+            den = Decimal(den_s)
+            if den == 0:
+                return None
+            return whole + (Decimal(num_s) / den)
+        if "/" in token:
+            num_s, den_s = token.split("/", 1)
+            den = Decimal(den_s)
+            if den == 0:
+                return None
+            return Decimal(num_s) / den
+        return Decimal(token)
+    except (InvalidOperation, ZeroDivisionError):
+        return None
+
+
+def _parse_leading_quantity(ingredient: str) -> ParsedQuantity | None:
+    """Parse a leading quantity or numeric range from an ingredient string.
+
+    Supports integers, decimals, simple fractions, mixed numbers, and ranges
+    such as `"2-3 cloves garlic"` or `"1/2-1 tsp salt"`. Returns `None` if there
+    is no valid leading quantity or if a fraction has a zero denominator.
+    """
+    match = LEADING_QUANTITY_RE.match(ingredient)
+    if not match:
+        return None
+
+    low = _parse_single_quantity(match.group("low"))
+    if low is None:
+        return None
+
+    range_sep = match.group("range_sep")
+    high: Decimal | None = None
+    if match.group("high") is not None:
+        high = _parse_single_quantity(match.group("high"))
+        if high is None:
+            return None
+
+    return ParsedQuantity(
+        lead=match.group("lead"),
+        low=low,
+        range_sep=range_sep,
+        high=high,
+        sep=match.group("sep"),
+        rest=match.group("rest"),
+    )
+
+
+MIN_SCALED_QUANTITY = Decimal("1e-9")
+MAX_SCALED_QUANTITY = Decimal("1e12")
+
+
+def _scale_and_format(value: Decimal, factor_dec: Decimal) -> str:
+    """Scale `value` by `factor_dec` and return plain fixed-point text."""
+    scaled = value * factor_dec
+    if not scaled.is_finite():
+        raise ValueError("scaled quantity out of supported range")
+    if value > 0 and (scaled < MIN_SCALED_QUANTITY or scaled > MAX_SCALED_QUANTITY):
+        raise ValueError("scaled quantity out of supported range")
+
+    if scaled == 0:
+        return "0"
+
+    if abs(scaled) >= Decimal("0.0001"):
+        rounded = scaled.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        text = format(rounded, "f")
+    else:
+        # Preserve 4 significant digits in plain decimal notation (never 1e-05).
+        exponent = scaled.adjusted()
+        precision = max(4, -exponent + 3)
+        quant = Decimal(1).scaleb(-precision)
+        rounded = scaled.quantize(quant, rounding=ROUND_HALF_UP)
+        text = format(rounded, "f")
+
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def scale_ingredient(ingredient: str, factor: float) -> str:
+    """Scale a leading quantity or numeric range in `ingredient` by `factor`."""
+    if not math.isfinite(factor) or factor <= 0:
+        raise ValueError("factor must be a finite number greater than 0")
+
+    parsed = _parse_leading_quantity(ingredient)
+    if parsed is None:
+        return ingredient
+
+    factor_dec = Decimal(str(factor))
+    low_str = _scale_and_format(parsed.low, factor_dec)
+    if parsed.high is not None and parsed.range_sep is not None:
+        high_str = _scale_and_format(parsed.high, factor_dec)
+        qty_str = f"{low_str}{parsed.range_sep}{high_str}"
+    else:
+        qty_str = low_str
+    return f"{parsed.lead}{qty_str}{parsed.sep}{parsed.rest}"
+
+
+@app.get("/recipes/{recipe_id}/scaled", response_model=ScaledRecipeOut)
+def get_scaled_recipe(
+    recipe_id: int,
+    factor: float = Query(..., description="Finite positive scale multiplier (> 0)"),
+) -> ScaledRecipeOut:
+    if not math.isfinite(factor) or factor <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="factor must be a finite number greater than 0",
+        )
+    with closing(get_db()) as conn:
+        row = conn.execute("SELECT * FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="unknown recipe")
+    recipe = _row_to_recipe(row)
+    try:
+        scaled_ingredients = [
+            scale_ingredient(item, factor) for item in recipe["ingredients"]
+        ]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ScaledRecipeOut(
+        id=recipe["id"],
+        title=recipe["title"],
+        ingredients=scaled_ingredients,
+        tags=recipe["tags"],
+        scale_factor=factor,
+    )

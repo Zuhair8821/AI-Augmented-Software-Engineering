@@ -121,3 +121,167 @@ def test_list_recipes_blank_tag_returns_all():
     r = client.get("/recipes", params={"tag": "   "})
     assert r.status_code == 200
     assert [rec["title"] for rec in r.json()] == ["A", "B"]
+
+
+# --- Task C: Ingredient scaling tests (Round 3 final) ---
+
+
+def test_scaled_recipe_doubles_integers_decimals_fractions_and_mixed_numbers():
+    rid = client.post(
+        "/recipes",
+        json={
+            "title": "Bread",
+            "ingredients": [
+                "200 g flour",
+                "200g sugar",
+                "1.5 cups water",
+                "1/2 tsp salt",
+                "1 1/2 cups oats",
+                "1/0 tsp invalid",
+                "pinch of cinnamon",
+            ],
+            "tags": ["baking"],
+        },
+    ).json()["id"]
+
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": 2})
+    assert r.status_code == 200
+    assert r.json() == {
+        "id": rid,
+        "title": "Bread",
+        "ingredients": [
+            "400 g flour",
+            "400g sugar",
+            "3 cups water",
+            "1 tsp salt",
+            "3 cups oats",
+            "1/0 tsp invalid",
+            "pinch of cinnamon",
+        ],
+        "tags": ["baking"],
+        "scale_factor": 2.0,
+    }
+
+
+def test_scaled_recipe_handles_ranges_and_leaves_malformed_tokens_unchanged():
+    rid = client.post(
+        "/recipes",
+        json={
+            "title": "Garlic Pasta",
+            "ingredients": [
+                "2-3 cloves garlic",
+                "1 - 2 tbsp olive oil",
+                "1/2-1 tsp chili flakes",
+                "1/2/3 cups malformed",
+                "1.2.3 cups malformed",
+                "1/2.5 cups malformed",
+                "1 1/0 cups malformed",
+            ],
+        },
+    ).json()["id"]
+
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": 2})
+    assert r.status_code == 200
+    assert r.json()["ingredients"] == [
+        "4-6 cloves garlic",
+        "2 - 4 tbsp olive oil",
+        "1-2 tsp chili flakes",
+        "1/2/3 cups malformed",
+        "1.2.3 cups malformed",
+        "1/2.5 cups malformed",
+        "1 1/0 cups malformed",
+    ]
+
+
+def test_scaled_recipe_fractional_factor_and_small_fixed_point_quantities():
+    rid = client.post(
+        "/recipes",
+        json={
+            "title": "Saffron Rice",
+            "ingredients": ["0.25 tsp salt", "0.01 tsp saffron", "1 cup rice"],
+        },
+    ).json()["id"]
+
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": 0.25})
+    assert r.status_code == 200
+    assert r.json()["ingredients"] == [
+        "0.0625 tsp salt",
+        "0.0025 tsp saffron",
+        "0.25 cup rice",
+    ]
+
+    r_tiny = client.get(f"/recipes/{rid}/scaled", params={"factor": 0.001})
+    assert r_tiny.status_code == 200
+    assert r_tiny.json()["ingredients"][1] == "0.00001 tsp saffron"
+
+
+def test_scaled_recipe_identity_and_empty_ingredients():
+    rid = client.post("/recipes", json={"title": "Empty", "ingredients": []}).json()["id"]
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": 1})
+    assert r.status_code == 200
+    assert r.json()["ingredients"] == []
+
+    rid2 = client.post(
+        "/recipes", json={"title": "Soup", "ingredients": ["2 cups broth"]}
+    ).json()["id"]
+    r2 = client.get(f"/recipes/{rid2}/scaled", params={"factor": 1})
+    assert r2.status_code == 200
+    assert r2.json()["ingredients"] == ["2 cups broth"]
+
+
+def test_scaled_recipe_rejects_overflow_and_underflow():
+    rid = client.post(
+        "/recipes",
+        json={"title": "Extreme", "ingredients": ["200 g flour", "0.001 tsp saffron"]},
+    ).json()["id"]
+
+    r_over = client.get(f"/recipes/{rid}/scaled", params={"factor": "1e308"})
+    assert r_over.status_code == 400
+    assert "out of supported range" in r_over.json()["detail"]
+
+    r_under = client.get(f"/recipes/{rid}/scaled", params={"factor": "1e-320"})
+    assert r_under.status_code == 400
+    assert "out of supported range" in r_under.json()["detail"]
+
+
+def test_scale_ingredient_helper_validates_factor():
+    with pytest.raises(ValueError, match="finite"):
+        main.scale_ingredient("200 g flour", 0)
+    with pytest.raises(ValueError, match="finite"):
+        main.scale_ingredient("200 g flour", float("nan"))
+
+
+def test_scaled_recipe_does_not_mutate_stored_recipe():
+    original_ingredients = ["200 g flour", "1/2 tsp salt"]
+    rid = client.post(
+        "/recipes",
+        json={"title": "Flatbread", "ingredients": original_ingredients, "tags": ["bread"]},
+    ).json()["id"]
+
+    scaled = client.get(f"/recipes/{rid}/scaled", params={"factor": 3})
+    assert scaled.status_code == 200
+    assert scaled.json()["ingredients"] == ["600 g flour", "1.5 tsp salt"]
+
+    fetched = client.get(f"/recipes/{rid}")
+    assert fetched.status_code == 200
+    assert fetched.json()["ingredients"] == original_ingredients
+    assert "scale_factor" not in fetched.json()
+
+
+def test_scaled_recipe_unknown_404():
+    r = client.get("/recipes/99999/scaled", params={"factor": 2})
+    assert r.status_code == 404
+
+
+@pytest.mark.parametrize("bad_factor", ["0", "-1", "-0.5", "nan", "inf", "-inf"])
+def test_scaled_recipe_rejects_non_positive_or_non_finite_factor(bad_factor):
+    rid = client.post("/recipes", json={"title": "Tea", "ingredients": ["1 cup water"]}).json()["id"]
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": bad_factor})
+    assert r.status_code == 400
+    assert "finite" in r.json()["detail"]
+
+
+def test_scaled_recipe_rejects_missing_or_non_numeric_factor():
+    rid = client.post("/recipes", json={"title": "Tea"}).json()["id"]
+    assert client.get(f"/recipes/{rid}/scaled").status_code == 422
+    assert client.get(f"/recipes/{rid}/scaled", params={"factor": "twice"}).status_code == 422

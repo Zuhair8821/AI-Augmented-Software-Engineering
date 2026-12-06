@@ -1,8 +1,17 @@
+import pytest
 from fastapi.testclient import TestClient
 
-from main import app
+import main
 
-client = TestClient(app)
+client = TestClient(main.app)
+
+
+@pytest.fixture(autouse=True)
+def isolated_db(tmp_path, monkeypatch):
+    """Give every test an isolated temporary SQLite database."""
+    db_file = tmp_path / "test_recipes.db"
+    monkeypatch.setattr(main, "DB_PATH", db_file)
+    main.init_db()
 
 
 def test_create_and_get_recipe():
@@ -28,3 +37,39 @@ def test_list_recipes():
 def test_unknown_recipe_404():
     r = client.get("/recipes/99999")
     assert r.status_code == 404
+
+
+# --- Task B: Tag filter tests ---
+
+
+def test_list_recipes_filters_by_tag():
+    client.post("/recipes", json={"title": "Pancakes", "tags": ["breakfast", "sweet"]})
+    client.post("/recipes", json={"title": "Omelette", "tags": ["Breakfast", "savory"]})
+    client.post("/recipes", json={"title": "Pasta", "tags": ["dinner"]})
+
+    r = client.get("/recipes", params={"tag": "breakfast"})
+    assert r.status_code == 200
+    titles = [rec["title"] for rec in r.json()]
+    assert titles == ["Pancakes", "Omelette"]
+
+
+def test_list_recipes_tag_filter_trims_and_ignores_case():
+    client.post("/recipes", json={"title": "Smoothie", "tags": [" Vegan ", "quick"]})
+    r = client.get("/recipes", params={"tag": "  VEGAN  "})
+    assert r.status_code == 200
+    assert [rec["title"] for rec in r.json()] == ["Smoothie"]
+
+
+def test_list_recipes_tag_no_match_returns_empty():
+    client.post("/recipes", json={"title": "Salad", "tags": ["lunch"]})
+    r = client.get("/recipes", params={"tag": "dessert"})
+    assert r.status_code == 200
+    assert r.json() == []
+
+
+def test_list_recipes_blank_tag_returns_all():
+    client.post("/recipes", json={"title": "A", "tags": ["one"]})
+    client.post("/recipes", json={"title": "B", "tags": ["two"]})
+    r = client.get("/recipes", params={"tag": "   "})
+    assert r.status_code == 200
+    assert [rec["title"] for rec in r.json()] == ["A", "B"]

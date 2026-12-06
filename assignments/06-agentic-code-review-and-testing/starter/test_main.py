@@ -38,7 +38,7 @@ def test_checkin_unknown_habit_404():
     assert r.status_code == 404
 
 
-# --- Unit tests for calculate_streak ---
+# --- Task 1: Unit tests for calculate_streak ---
 
 
 def test_calculate_streak_consecutive_days():
@@ -92,7 +92,7 @@ def test_calculate_streak_across_month_and_year_boundaries():
     assert main.calculate_streak(days, today=today) == 4
 
 
-# --- API tests for GET /habits/{habit_id}/streak ---
+# --- Task 1: API tests for GET /habits/{habit_id}/streak ---
 
 
 def test_get_streak_unknown_habit_404():
@@ -144,3 +144,88 @@ def test_get_streak_isolated_between_habits(monkeypatch):
 
     assert client.get(f"/habits/{h1}/streak").json()["streak"] == 1
     assert client.get(f"/habits/{h2}/streak").json()["streak"] == 3
+
+
+# --- Task 2: Habit name validation tests ---
+
+
+@pytest.mark.parametrize("bad_name", ["", "   ", "\t\n"])
+def test_create_habit_rejects_empty_or_whitespace_name(bad_name):
+    r = client.post("/habits", json={"name": bad_name})
+    assert r.status_code == 422
+    messages = [err["msg"] for err in r.json()["detail"]]
+    assert any("habit name must not be empty" in msg for msg in messages)
+
+
+def test_create_habit_trims_surrounding_whitespace():
+    r = client.post("/habits", json={"name": "  Drink water  "})
+    assert r.status_code == 200
+    assert r.json()["name"] == "Drink water"
+
+
+def test_create_habit_accepts_max_length_and_rejects_over_limit():
+    ok = client.post("/habits", json={"name": "a" * 100})
+    assert ok.status_code == 200
+    assert len(ok.json()["name"]) == 100
+
+    bad = client.post("/habits", json={"name": "a" * 101})
+    assert bad.status_code == 422
+    messages = [err["msg"] for err in bad.json()["detail"]]
+    assert any("at most 100 characters" in msg for msg in messages)
+
+
+@pytest.mark.parametrize("bad_name", ["Read\nbooks", "Read\n", "Read\x00"])
+def test_create_habit_rejects_control_characters(bad_name):
+    r = client.post("/habits", json={"name": bad_name})
+    assert r.status_code == 422
+    messages = [err["msg"] for err in r.json()["detail"]]
+    assert any("control characters" in msg for msg in messages)
+
+
+def test_create_habit_rejected_input_does_not_persist():
+    r = client.post("/habits", json={"name": "   "})
+    assert r.status_code == 422
+    assert client.get("/habits").json() == []
+
+
+# --- Task 2: Check-in day validation tests ---
+
+
+@pytest.mark.parametrize(
+    "bad_day",
+    [
+        "",
+        "   ",
+        "not-a-date",
+        "09/22/2026",
+        "2026-9-2",
+        "20260922",
+        "2026-09-22T10:00:00",
+        " 2026-09-22 ",
+        "2026-09-22\n",
+        "٢٠٢٦-٠٩-٢٢",
+    ],
+)
+def test_checkin_rejects_malformed_day_format(bad_day):
+    hid = client.post("/habits", json={"name": "Walk"}).json()["id"]
+    r = client.post(f"/habits/{hid}/checkin", json={"day": bad_day})
+    assert r.status_code == 422
+    messages = [err["msg"] for err in r.json()["detail"]]
+    assert any("YYYY-MM-DD" in msg for msg in messages)
+    assert client.get(f"/habits/{hid}/checkins").json() == []
+
+
+@pytest.mark.parametrize("impossible_day", ["2026-02-30", "2026-13-01", "2025-02-29"])
+def test_checkin_rejects_impossible_calendar_date(impossible_day):
+    hid = client.post("/habits", json={"name": "Walk"}).json()["id"]
+    r = client.post(f"/habits/{hid}/checkin", json={"day": impossible_day})
+    assert r.status_code == 422
+    messages = [err["msg"] for err in r.json()["detail"]]
+    assert any("not a valid calendar date" in msg for msg in messages)
+
+
+def test_checkin_accepts_valid_leap_day():
+    hid = client.post("/habits", json={"name": "Walk"}).json()["id"]
+    r = client.post(f"/habits/{hid}/checkin", json={"day": "2024-02-29"})
+    assert r.status_code == 200
+    assert r.json() == {"habit_id": hid, "day": "2024-02-29"}

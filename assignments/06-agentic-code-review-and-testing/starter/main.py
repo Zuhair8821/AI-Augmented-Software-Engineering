@@ -18,10 +18,11 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 DB_PATH = Path(__file__).parent / "habits.db"
-ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MAX_HABIT_NAME_LENGTH = 100
+ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
 
 app = FastAPI(title="Habit Tracker")
 
@@ -53,9 +54,36 @@ init_db()
 class HabitIn(BaseModel):
     name: str
 
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("habit name must not be empty")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("habit name must not contain control characters")
+        if len(cleaned) > MAX_HABIT_NAME_LENGTH:
+            raise ValueError(
+                f"habit name must be at most {MAX_HABIT_NAME_LENGTH} characters"
+            )
+        return cleaned
+
 
 class CheckinIn(BaseModel):
     day: str  # ISO date, e.g. "2026-09-22"
+
+    @field_validator("day")
+    @classmethod
+    def validate_day(cls, value: str) -> str:
+        if not ISO_DATE_RE.fullmatch(value):
+            raise ValueError(
+                "day must be a valid ISO date in YYYY-MM-DD format (e.g. 2026-09-22)"
+            )
+        try:
+            date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(f"day is not a valid calendar date: '{value}'") from exc
+        return value
 
 
 class StreakOut(BaseModel):
@@ -79,7 +107,7 @@ def calculate_streak(days: Iterable[str], today: date | None = None) -> int:
     reference_day = today if today is not None else get_today()
     valid_days: set[date] = set()
     for raw_day in days:
-        if not isinstance(raw_day, str) or not ISO_DATE_RE.match(raw_day):
+        if not isinstance(raw_day, str) or not ISO_DATE_RE.fullmatch(raw_day):
             continue
         try:
             parsed = date.fromisoformat(raw_day)
